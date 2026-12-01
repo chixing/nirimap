@@ -106,10 +106,11 @@ impl MinimapWidget {
 
         // If not always visible, schedule hide after timeout
         // (unless we are in Overview and show_on_overview is enabled)
-        if !behavior.always_visible && !behavior.overview_only {
-            if !(behavior.show_on_overview && self.overview_open.get()) {
-                self.schedule_hide();
-            }
+        if !behavior.always_visible
+            && !behavior.overview_only
+            && !(behavior.show_on_overview && self.overview_open.get())
+        {
+            self.schedule_hide();
         }
     }
 
