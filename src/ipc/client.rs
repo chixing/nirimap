@@ -38,6 +38,13 @@ impl NiriClient {
         }
     }
 
+    pub fn overview_open(&mut self) -> Result<bool> {
+        match self.send(Request::OverviewState)? {
+            Response::OverviewState(state) => Ok(state.is_open),
+            other => anyhow::bail!("Unexpected response for OverviewState: {:?}", other),
+        }
+    }
+
     /// Focus a window by its Niri window ID.
     pub fn focus_window(&mut self, window_id: u64) -> Result<()> {
         let reply = self.send(Request::Action(Action::FocusWindow { id: window_id }))?;

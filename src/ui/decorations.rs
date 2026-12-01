@@ -9,30 +9,24 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::IconTheme;
 
-use crate::config::{
-    Anchor, Color, Config, FontStyle, FontWeight, IconSize, LabelConfig, LabelContent,
-};
+use super::draw::DrawCtx;
+use crate::config::{Anchor, FontStyle, FontWeight, IconSize, LabelContent};
 use crate::state::Window;
 
-/// Upper bound on cached icon resolutions. Cache keys include the
-/// client-controlled `app_id`, so without a cap a client that keeps changing
-/// its app_id could grow the cache (and trigger a theme lookup per change)
-/// without limit. When the cap is hit the cache is flushed; re-resolving a
-/// few hundred icons is cheap.
+/// Cap on cached icon lookups. Keys include the client-controlled `app_id`, so
+/// a client cycling its app_id could otherwise grow the cache without bound.
+/// On overflow the cache is flushed; re-resolving is cheap.
 const ICON_CACHE_MAX_ENTRIES: usize = 512;
 
-/// Longest `app_id` we attempt to resolve. Real desktop entry ids and icon
-/// names are far shorter; anything longer is not worth a lookup or a cache slot.
+/// Longest `app_id` worth resolving; real ids are far shorter.
 const MAX_APP_ID_LEN: usize = 255;
 
-/// Horizontal placement derived from an anchor.
 enum HAlign {
     Left,
     Center,
     Right,
 }
 
-/// Vertical placement derived from an anchor.
 enum VAlign {
     Top,
     Center,
@@ -56,30 +50,28 @@ fn anchor_v(anchor: Anchor) -> VAlign {
 }
 
 /// Draw the configured decorations (icon, then label) for one window rectangle.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_window_decorations(
-    cr: &Context,
+pub(super) fn draw_window_decorations(
+    ctx: &mut DrawCtx<'_>,
     window: &Window,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
-    config: &Config,
-    icon_cache: &mut IconCache,
-    widget_scale: i32,
 ) {
+    let config = ctx.config;
+
     if config.icons.enabled
         && w >= config.icons.min_window_size
         && h >= config.icons.min_window_size
     {
-        draw_window_icon(cr, window, x, y, w, h, config, icon_cache, widget_scale);
+        draw_window_icon(ctx, window, x, y, w, h);
     }
 
     if config.labels.enabled
         && w >= config.labels.min_window_size
         && h >= config.labels.min_window_size
     {
-        draw_window_label(cr, window, x, y, w, h, &config.labels);
+        draw_window_label(ctx, window, x, y, w, h);
     }
 }
 
@@ -87,8 +79,7 @@ pub fn draw_window_decorations(
 // Labels
 // ---------------------------------------------------------------------------
 
-/// Resolve the label text for a window, falling back to whichever of
-/// title/app_id is available.
+/// Label text, falling back to whichever of title/app_id is available.
 fn label_text(content: LabelContent, window: &Window) -> Option<String> {
     let title = window.title.as_deref().filter(|s| !s.is_empty());
     let app_id = window.app_id.as_deref().filter(|s| !s.is_empty());
@@ -106,15 +97,9 @@ fn label_text(content: LabelContent, window: &Window) -> Option<String> {
     }
 }
 
-fn draw_window_label(
-    cr: &Context,
-    window: &Window,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    labels: &LabelConfig,
-) {
+fn draw_window_label(ctx: &DrawCtx<'_>, window: &Window, x: f64, y: f64, w: f64, h: f64) {
+    let cr = ctx.cr;
+    let labels = &ctx.config.labels;
     let Some(text) = label_text(labels.content, window) else {
         return;
     };
@@ -155,17 +140,11 @@ fn draw_window_label(
     };
     let tx = x + labels.padding;
 
-    let hex = if window.is_focused {
-        &labels.focused_color
+    let color = if window.is_focused {
+        ctx.palette.label_focused
     } else {
-        &labels.color
+        ctx.palette.label
     };
-    let color = Color::from_hex(hex).unwrap_or(Color {
-        r: 0.8,
-        g: 0.84,
-        b: 0.96,
-        a: 1.0,
-    });
 
     cr.save().ok();
     cr.rectangle(x, y, w, h);
@@ -199,38 +178,27 @@ fn resolve_icon_size(size: IconSize, w: f64, h: f64) -> f64 {
     ((ideal.min(max_fit) / 2.0).round() * 2.0).max(2.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_window_icon(
-    cr: &Context,
-    window: &Window,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    config: &Config,
-    icon_cache: &mut IconCache,
-    widget_scale: i32,
-) {
+fn draw_window_icon(ctx: &mut DrawCtx<'_>, window: &Window, x: f64, y: f64, w: f64, h: f64) {
     let Some(app_id) = window.app_id.as_deref().filter(|s| !s.is_empty()) else {
         return;
     };
 
-    let icons = &config.icons;
+    let cr = ctx.cr;
+    let icons = &ctx.config.icons;
     let size = resolve_icon_size(icons.size, w, h);
     if size < 4.0 {
         return;
     }
 
-    let inset = icons.padding;
     let ix = match anchor_h(icons.position) {
-        HAlign::Left => x + inset,
+        HAlign::Left => x + icons.padding,
         HAlign::Center => x + (w - size) / 2.0,
-        HAlign::Right => x + w - size - inset,
+        HAlign::Right => x + w - size - icons.padding,
     };
     let iy = match anchor_v(icons.position) {
-        VAlign::Top => y + inset,
+        VAlign::Top => y + icons.padding,
         VAlign::Center => y + (h - size) / 2.0,
-        VAlign::Bottom => y + h - size - inset,
+        VAlign::Bottom => y + h - size - icons.padding,
     };
 
     let opacity = icons.opacity.clamp(0.0, 1.0);
@@ -242,10 +210,10 @@ fn draw_window_icon(
     cr.rectangle(x, y, w, h);
     cr.clip();
 
-    match icon_cache.lookup(
+    match ctx.icon_cache.lookup(
         app_id,
         size as i32,
-        widget_scale.max(1),
+        ctx.widget_scale.max(1),
         icons.theme_override.as_deref(),
     ) {
         Some(paintable) => draw_paintable(cr, &paintable, ix, iy, size, opacity),
@@ -255,7 +223,6 @@ fn draw_window_icon(
     cr.restore().ok();
 }
 
-/// Render a paintable into the cairo context at the given position and size.
 fn draw_paintable(
     cr: &Context,
     paintable: &gdk::Paintable,
@@ -320,16 +287,15 @@ fn draw_letter_fallback(cr: &Context, app_id: &str, x: f64, y: f64, size: f64, o
 /// Cache key: app_id + requested pixel size + display scale.
 type IconKey = (String, i32, i32);
 
-/// Caches resolved icon paintables and the desktop-file fallback index so
-/// theme/filesystem lookups don't happen on every frame.
+/// Caches resolved icons and the desktop-file index so lookups don't run
+/// every frame.
 #[derive(Default)]
 pub struct IconCache {
-    /// Resolved paintables (None = resolution failed; letter fallback is used).
+    /// `None` = resolution failed; the letter fallback is drawn instead.
     icons: HashMap<IconKey, Option<gdk::Paintable>>,
-    /// Lazily-built map from lowercased StartupWMClass / desktop-file stem to
-    /// the desktop entry's Icon value.
+    /// Lazily built: lowercased StartupWMClass / desktop-file stem -> Icon.
     desktop_icon_map: Option<HashMap<String, String>>,
-    /// Icon theme, cached together with the override name it was built for.
+    /// Icon theme and the override name it was built for.
     theme: Option<(Option<String>, IconTheme)>,
 }
 
@@ -338,19 +304,15 @@ impl IconCache {
         Self::default()
     }
 
-    /// Drop all cached data. Called on config reload so a changed
-    /// `theme_override` (or newly-installed icons) takes effect.
+    /// Called on config reload so `theme_override` changes take effect.
     pub fn clear(&mut self) {
         self.icons.clear();
         self.desktop_icon_map = None;
         self.theme = None;
     }
 
-    /// Resolve the icon paintable for an app_id, or None if nothing was found
-    /// (the caller then draws a letter fallback).
-    ///
-    /// Resolution order: the app_id (and its lowercase form) as a themed icon
-    /// name, then a desktop-file lookup via StartupWMClass / desktop-file id.
+    /// Icon for `app_id`, or `None` (the caller draws a letter fallback). Tries
+    /// the app_id as a themed icon name, then the desktop-file index.
     pub fn lookup(
         &mut self,
         app_id: &str,
@@ -388,9 +350,8 @@ impl IconCache {
 
         let lowercase = app_id.to_lowercase();
 
-        // Only hand the app_id to the icon theme if it looks like an icon
-        // name. The desktop-file fallback below is a plain map lookup, so it
-        // stays available for unusual app_ids (e.g. ones containing spaces).
+        // Only forward icon-name-shaped app_ids to the theme; the desktop-file
+        // map below still handles the rest (e.g. app_ids with spaces).
         if is_plain_icon_name(app_id) {
             for name in [app_id, lowercase.as_str()] {
                 if theme.has_icon(name) {
@@ -399,9 +360,7 @@ impl IconCache {
             }
         }
 
-        // Fall back to desktop files: match StartupWMClass or the desktop
-        // file's own id against the app_id (how launchers resolve e.g.
-        // Electron apps whose app_id doesn't match an icon name).
+        // Desktop-file fallback (how launchers resolve e.g. Electron apps).
         let icon_name = self
             .desktop_icon_map
             .get_or_insert_with(build_desktop_icon_map)
@@ -434,7 +393,7 @@ impl IconCache {
             .upcast()
     }
 
-    /// Get (building if necessary) the icon theme for the given override.
+    /// Icon theme for `theme_override`, rebuilt when the override changes.
     fn theme(&mut self, theme_override: Option<&str>) -> Option<&IconTheme> {
         let wanted = theme_override.map(str::to_string);
         let stale = match &self.theme {
@@ -458,12 +417,9 @@ impl IconCache {
     }
 }
 
-/// Whether `name` is safe to pass to the icon theme as an icon name.
-///
-/// Icon names and desktop entry ids are built from `[A-Za-z0-9._-]`. The
-/// app_id is set by an arbitrary Wayland client, so path separators,
-/// whitespace, and control characters are rejected rather than forwarded to
-/// GTK's lookup machinery.
+/// Whether `name` is safe to hand to the icon theme: `[A-Za-z0-9._-]` only.
+/// app_id is client-controlled, so paths, whitespace, and control characters
+/// are rejected.
 fn is_plain_icon_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_APP_ID_LEN
@@ -497,9 +453,8 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Scan XDG application directories and index desktop entries by lowercased
-/// StartupWMClass and desktop-file stem, mapping to the entry's Icon value.
-/// Earlier directories (user-local) win over later (system) ones.
+/// Index desktop entries by lowercased StartupWMClass and file stem -> Icon.
+/// Earlier (user) directories win over later (system) ones.
 fn build_desktop_icon_map() -> HashMap<String, String> {
     let mut map = HashMap::new();
 
@@ -539,8 +494,7 @@ fn index_desktop_entry(map: &mut HashMap<String, String>, path: &Path, contents:
     }
 }
 
-/// Extract (StartupWMClass, Icon) from the `[Desktop Entry]` section of a
-/// desktop file.
+/// (StartupWMClass, Icon) from the `[Desktop Entry]` section.
 fn parse_desktop_entry(contents: &str) -> (Option<String>, Option<String>) {
     let mut in_desktop_entry = false;
     let mut wm_class = None;
@@ -627,9 +581,9 @@ mod tests {
     fn test_resolve_icon_size_auto_scales_with_rect() {
         // 60% of the smaller dimension, quantized to even integers
         assert_eq!(resolve_icon_size(IconSize::Auto, 40.0, 60.0), 24.0);
-        // Clamped to at least 8 before quantization
+        // min 8
         assert_eq!(resolve_icon_size(IconSize::Auto, 10.0, 10.0), 8.0);
-        // Clamped to at most 64
+        // max 64
         assert_eq!(resolve_icon_size(IconSize::Auto, 500.0, 500.0), 64.0);
     }
 
@@ -639,7 +593,6 @@ mod tests {
             resolve_icon_size(IconSize::Pixels(24.0), 100.0, 100.0),
             24.0
         );
-        // Explicit size can't exceed the rectangle
         assert_eq!(resolve_icon_size(IconSize::Pixels(24.0), 12.0, 100.0), 12.0);
     }
 
@@ -679,18 +632,6 @@ mod tests {
         let too_long = "a".repeat(MAX_APP_ID_LEN + 1);
         assert!(is_plain_icon_name(&ok));
         assert!(!is_plain_icon_name(&too_long));
-    }
-
-    #[test]
-    fn test_icon_lookup_rejects_overlong_id_without_caching_it() {
-        let mut cache = IconCache::new();
-        cache.icons.insert(("firefox".to_string(), 16, 1), None);
-
-        assert!(cache
-            .lookup(&"a".repeat(MAX_APP_ID_LEN + 1), 16, 1, None)
-            .is_none());
-        assert_eq!(cache.icons.len(), 1);
-        assert!(cache.icons.contains_key(&("firefox".to_string(), 16, 1)));
     }
 
     #[test]

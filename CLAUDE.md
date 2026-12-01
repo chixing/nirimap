@@ -12,6 +12,7 @@ nirimap is a workspace minimap overlay for the Niri Wayland compositor. It displ
 src/
 ├── main.rs           # Entry point, GTK app setup, event loop integration
 ├── config.rs         # Configuration loading/parsing from TOML
+├── config_watcher.rs # Configuration file watching and debounce
 ├── ipc/
 │   ├── mod.rs        # Module exports
 │   ├── client.rs     # Niri socket connection for queries
@@ -22,7 +23,8 @@ src/
 └── ui/
     ├── mod.rs        # Module exports
     ├── layer.rs      # GTK4 layer-shell window setup
-    ├── minimap.rs    # Cairo drawing and widget logic
+    ├── minimap.rs    # Per-output drawing and widget logic
+    ├── draw.rs       # Per-frame drawing context and cached color palette
     └── decorations.rs # Window labels (PangoCairo) and app icons (IconTheme + cache)
 ```
 
@@ -30,7 +32,8 @@ src/
 
 ### IPC Communication
 - Uses `niri-ipc` crate to communicate with Niri via Unix socket (`$NIRI_SOCKET`)
-- Subscribes to event stream for real-time updates
+- Subscribes to the event stream and reconnects with a full snapshot if it drops
+- The GTK main loop awaits the bounded IPC channel and applies coalesced update batches
 - Key events: `WindowOpenedOrChanged`, `WindowClosed`, `WindowFocusChanged`, `WorkspaceActivated`, `WindowLayoutsChanged`
 
 ### Rendering
@@ -41,7 +44,7 @@ src/
 
 ### Configuration
 - TOML config at `~/.config/nirimap/config.toml`
-- Hot reload via `notify` crate file watching
+- Hot reload via the `notify` crate after the changed file settles
 - Config stored in `Rc<RefCell<Config>>` for runtime updates
 
 ### Visibility Control

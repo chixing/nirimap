@@ -9,7 +9,8 @@ use gtk4::prelude::*;
 use gtk4::{ApplicationWindow, DrawingArea, GestureClick};
 
 use super::decorations::{draw_window_decorations, IconCache};
-use crate::config::{Color, Config, DisplayConfig, WorkspaceMode};
+use super::draw::{DrawCtx, Palette};
+use crate::config::{Config, DisplayConfig, WorkspaceMode};
 use crate::state::{MinimapState, Window, Workspace};
 
 /// Outer padding around the minimap content, in minimap pixels.
@@ -36,6 +37,7 @@ pub struct MinimapWidget {
     last_shown_focus_id: Rc<Cell<Option<u64>>>,
     /// Cache of resolved application icons, cleared on config reload
     icon_cache: Rc<RefCell<IconCache>>,
+    palette: Rc<Cell<Palette>>,
 }
 
 impl MinimapWidget {
@@ -55,6 +57,7 @@ impl MinimapWidget {
         drawing_area.set_content_height(height);
         drawing_area.set_content_width(height); // Start square
 
+        let palette = Palette::from_config(&config.borrow());
         let widget = Self {
             drawing_area,
             state,
@@ -67,6 +70,7 @@ impl MinimapWidget {
             last_size_signature: Rc::new(Cell::new(0)),
             last_shown_focus_id: Rc::new(Cell::new(None)),
             icon_cache: Rc::new(RefCell::new(IconCache::new())),
+            palette: Rc::new(Cell::new(palette)),
         };
 
         widget.setup_draw_handler();
@@ -186,25 +190,12 @@ impl MinimapWidget {
         }
     }
 
-    /// Reload the configuration from disk
-    pub fn reload_config(&self) {
-        match Config::load() {
-            Ok(new_config) => {
-                // Update the config
-                *self.config.borrow_mut() = new_config;
-
-                // Drop cached icons so theme_override changes take effect
-                self.icon_cache.borrow_mut().clear();
-
-                // Trigger resize and redraw
-                self.refresh_geometry_and_draw();
-
-                tracing::info!("Configuration reloaded");
-            }
-            Err(e) => {
-                tracing::error!("Failed to reload configuration: {}", e);
-            }
-        }
+    /// Refresh per-monitor drawing caches after the shared config is reloaded.
+    pub fn refresh_config(&self) {
+        self.palette
+            .set(Palette::from_config(&self.config.borrow()));
+        self.icon_cache.borrow_mut().clear();
+        self.refresh_geometry_and_draw();
     }
 
     /// Get the underlying DrawingArea widget
@@ -349,22 +340,26 @@ impl MinimapWidget {
         let output = self.output.clone();
         let monitor = self.monitor.clone();
         let icon_cache = self.icon_cache.clone();
+        let palette = self.palette.clone();
 
         self.drawing_area
             .set_draw_func(move |area, cr, width, height| {
-                let cfg = config.borrow();
                 let (viewport_width, viewport_height) = monitor_logical_size(&monitor);
-                draw_minimap(
+                let mut ctx = DrawCtx {
                     cr,
+                    config: &config.borrow(),
+                    palette: palette.get(),
+                    icon_cache: &mut icon_cache.borrow_mut(),
+                    widget_scale: area.scale_factor(),
+                };
+                draw_minimap(
+                    &mut ctx,
                     width,
                     height,
                     &state.borrow(),
-                    &cfg,
                     viewport_width,
                     viewport_height,
                     &output,
-                    &mut icon_cache.borrow_mut(),
-                    area.scale_factor(),
                 );
             });
     }
@@ -974,22 +969,19 @@ fn row_scaled_width_centered(layout: &WorkspaceLayout<'_>, row_inner_height: f64
     layout.total_width * scale
 }
 
-/// Draw the minimap
-#[allow(clippy::too_many_arguments)]
+/// Draw the minimap for one output.
 fn draw_minimap(
-    cr: &Context,
+    ctx: &mut DrawCtx<'_>,
     width: i32,
     height: i32,
     state: &MinimapState,
-    config: &Config,
     viewport_width: f64,
     viewport_height: f64,
     output: &str,
-    icon_cache: &mut IconCache,
-    widget_scale: i32,
 ) {
-    let display = &config.display;
-    let appearance = &config.appearance;
+    let cr = ctx.cr;
+    let display = &ctx.config.display;
+    let appearance = &ctx.config.appearance;
     let width = width as f64;
     let height = height as f64;
 
@@ -1000,7 +992,7 @@ fn draw_minimap(
 
     // Optional background fill — applied in both modes; transparent by default.
     if appearance.background_opacity > 0.0 {
-        if let Some(bg_color) = Color::from_hex(&appearance.background) {
+        if let Some(bg_color) = ctx.palette.background {
             cr.set_source_rgba(
                 bg_color.r,
                 bg_color.g,
@@ -1025,15 +1017,12 @@ fn draw_minimap(
             }
             let row_inner_height = (height - PADDING * 2.0).max(0.0);
             draw_workspace_row_centered(
-                cr,
+                ctx,
                 &layout,
                 PADDING,
                 PADDING,
                 inner_width,
                 row_inner_height,
-                config,
-                icon_cache,
-                widget_scale,
                 state.overview_open,
             );
         }
@@ -1057,13 +1046,7 @@ fn draw_minimap(
                 viewport_height,
             );
 
-            let active_border = Color::from_hex(&appearance.active_workspace_border_color)
-                .unwrap_or(Color {
-                    r: 0.54,
-                    g: 0.71,
-                    b: 0.98,
-                    a: 1.0,
-                });
+            let active_border = ctx.palette.active_workspace_border;
 
             let mut y = PADDING;
             for layout in &rows {
@@ -1099,7 +1082,7 @@ fn draw_minimap(
 
                 if layout.has_tiled && geom.scale > 0.0 {
                     draw_workspace_row_viewport(
-                        cr,
+                        ctx,
                         layout,
                         PADDING,
                         y,
@@ -1107,9 +1090,6 @@ fn draw_minimap(
                         geom.row_height,
                         geom.scale,
                         geom.viewport_anchor_x,
-                        config,
-                        icon_cache,
-                        widget_scale,
                         state.overview_open,
                     );
                 }
@@ -1120,132 +1100,30 @@ fn draw_minimap(
     }
 }
 
-/// Draw all tiled windows of one workspace into the rectangle
-/// `(offset_x, offset_y, row_width, row_height)` using column-based centered layout.
-///
-/// Used for `current` mode: windows are grouped by column and laid out as a single
-/// scrolling-layout image, horizontally centered in the row.
-#[allow(clippy::too_many_arguments)]
+/// Center a single workspace within its row.
 fn draw_workspace_row_centered(
-    cr: &Context,
+    ctx: &mut DrawCtx<'_>,
     layout: &WorkspaceLayout<'_>,
     offset_x: f64,
     offset_y: f64,
     row_width: f64,
     row_height: f64,
-    config: &Config,
-    icon_cache: &mut IconCache,
-    widget_scale: i32,
     overview_open: bool,
 ) {
-    let appearance = &config.appearance;
     if layout.total_width <= 0.0 || layout.max_height <= 0.0 || row_height <= 0.0 {
         return;
     }
 
-    // Scale to fit height; horizontally center within the row.
     let scale = row_height / layout.max_height;
     let scaled_width = layout.total_width * scale;
     let x_origin = offset_x + (row_width - scaled_width).max(0.0) / 2.0;
-    let y_origin = offset_y;
-
-    let window_color = Color::from_hex(&appearance.window_color).unwrap_or(Color {
-        r: 0.27,
-        g: 0.28,
-        b: 0.35,
-        a: 1.0,
-    });
-    let focused_color = Color::from_hex(&appearance.focused_color).unwrap_or(Color {
-        r: 0.54,
-        g: 0.71,
-        b: 0.98,
-        a: 1.0,
-    });
-    let border_color = Color::from_hex(&appearance.border_color).unwrap_or(Color {
-        r: 0.42,
-        g: 0.44,
-        b: 0.53,
-        a: 1.0,
-    });
-
-    let gap = appearance.gap;
-    let half_gap = gap / 2.0;
-
-    for (&col_idx, windows) in &layout.columns {
-        let col_x = layout
-            .column_x_positions
-            .get(col_idx)
-            .copied()
-            .unwrap_or(0.0);
-        let mut y_pos = 0.0;
-
-        for window in windows {
-            let x = x_origin + col_x * scale;
-            let y = y_origin + y_pos * scale;
-            let w = window.size.0 * scale;
-            let h = window.size.1 * scale;
-
-            y_pos += window.size.1;
-
-            // Apply gap
-            let x = x + half_gap;
-            let y = y + half_gap;
-            let w = (w - gap).max(1.0);
-            let h = (h - gap).max(1.0);
-
-            if w < 1.0 || h < 1.0 {
-                continue;
-            }
-
-            let is_highlighted = window.is_focused
-                || (overview_open
-                    && layout.workspace.is_active
-                    && layout.workspace.active_window_id == Some(window.id));
-            let (fill_color, fill_alpha) = if is_highlighted {
-                (&focused_color, appearance.focused_opacity)
-            } else {
-                (&window_color, appearance.window_opacity)
-            };
-
-            if fill_alpha > 0.0 {
-                cr.set_source_rgba(fill_color.r, fill_color.g, fill_color.b, fill_alpha);
-                rounded_rectangle(cr, x, y, w, h, appearance.border_radius);
-                cr.fill().ok();
-            }
-
-            if appearance.border_width > 0.0 {
-                cr.set_source_rgba(
-                    border_color.r,
-                    border_color.g,
-                    border_color.b,
-                    border_color.a,
-                );
-                cr.set_line_width(appearance.border_width);
-                rounded_rectangle(cr, x, y, w, h, appearance.border_radius);
-                cr.stroke().ok();
-            }
-
-            draw_window_decorations(cr, window, x, y, w, h, config, icon_cache, widget_scale);
-        }
-    }
-
-    // Floating windows intentionally not drawn here: see comment in git history
-    // and issue #6 — viewport offset is not exposed by Niri IPC, so floating
-    // window placement on the minimap is unreliable.
+    draw_tiled_windows(ctx, layout, x_origin, offset_y, scale, overview_open);
 }
 
-/// Draw all tiled windows of one workspace using viewport-anchored column layout.
-///
-/// Used for `all` mode. Columns are placed in scrolling-layout coordinates,
-/// then shifted by the workspace's own `viewport_offset` so that the workspace
-/// viewport (workspace-x = viewport_offset) lands at the shared
-/// `viewport_anchor_x`. Different workspaces with different viewport offsets
-/// therefore shift horizontally relative to each other (Overview-style).
-/// The drawing is clipped to the row's bounds so content outside the row
-/// doesn't leak into neighbouring rows.
+/// Draw an Overview-style row aligned to the shared viewport anchor.
 #[allow(clippy::too_many_arguments)]
 fn draw_workspace_row_viewport(
-    cr: &Context,
+    ctx: &mut DrawCtx<'_>,
     layout: &WorkspaceLayout<'_>,
     offset_x: f64,
     offset_y: f64,
@@ -1253,48 +1131,36 @@ fn draw_workspace_row_viewport(
     row_height: f64,
     scale: f64,
     viewport_anchor_x: f64,
-    config: &Config,
-    icon_cache: &mut IconCache,
-    widget_scale: i32,
     overview_open: bool,
 ) {
-    let appearance = &config.appearance;
     if !layout.has_tiled || scale <= 0.0 || row_width <= 0.0 || row_height <= 0.0 {
         return;
     }
 
-    let window_color = Color::from_hex(&appearance.window_color).unwrap_or(Color {
-        r: 0.27,
-        g: 0.28,
-        b: 0.35,
-        a: 1.0,
-    });
-    let focused_color = Color::from_hex(&appearance.focused_color).unwrap_or(Color {
-        r: 0.54,
-        g: 0.71,
-        b: 0.98,
-        a: 1.0,
-    });
-    let border_color = Color::from_hex(&appearance.border_color).unwrap_or(Color {
-        r: 0.42,
-        g: 0.44,
-        b: 0.53,
-        a: 1.0,
-    });
+    let cr = ctx.cr;
+    let x_origin = viewport_anchor_x - layout.align_x * scale;
 
-    let gap = appearance.gap;
-    let half_gap = gap / 2.0;
-
-    // Screen x where this workspace's column at workspace-x = 0 sits.
-    // Equivalent to `viewport_anchor_x + anchored_left * scale`.
-    let row_x_origin = viewport_anchor_x - layout.align_x * scale;
-    let y_origin = offset_y;
-
-    // Clip to the row rect so off-viewport content doesn't leak into
-    // adjacent workspace rows or outside the widget.
+    // Keep off-viewport content from drawing across neighboring rows.
     cr.save().ok();
     cr.rectangle(offset_x, offset_y, row_width, row_height);
     cr.clip();
+    draw_tiled_windows(ctx, layout, x_origin, offset_y, scale, overview_open);
+    cr.restore().ok();
+}
+
+fn draw_tiled_windows(
+    ctx: &mut DrawCtx<'_>,
+    layout: &WorkspaceLayout<'_>,
+    x_origin: f64,
+    y_origin: f64,
+    scale: f64,
+    overview_open: bool,
+) {
+    let cr = ctx.cr;
+    let appearance = &ctx.config.appearance;
+    let gap = appearance.gap;
+    let half_gap = gap / 2.0;
+    let border = ctx.palette.border;
 
     for (&col_idx, windows) in &layout.columns {
         let col_x = layout
@@ -1305,55 +1171,38 @@ fn draw_workspace_row_viewport(
         let mut y_pos = 0.0;
 
         for window in windows {
-            let x = row_x_origin + col_x * scale;
-            let y = y_origin + y_pos * scale;
-            let w = window.size.0 * scale;
-            let h = window.size.1 * scale;
-
+            let x = x_origin + col_x * scale + half_gap;
+            let y = y_origin + y_pos * scale + half_gap;
+            let w = (window.size.0 * scale - gap).max(1.0);
+            let h = (window.size.1 * scale - gap).max(1.0);
             y_pos += window.size.1;
-
-            let x = x + half_gap;
-            let y = y + half_gap;
-            let w = (w - gap).max(1.0);
-            let h = (h - gap).max(1.0);
-
-            if w < 1.0 || h < 1.0 {
-                continue;
-            }
 
             let is_highlighted = window.is_focused
                 || (overview_open
                     && layout.workspace.is_active
                     && layout.workspace.active_window_id == Some(window.id));
-            let (fill_color, fill_alpha) = if is_highlighted {
-                (&focused_color, appearance.focused_opacity)
+            let (fill, alpha) = if is_highlighted {
+                (ctx.palette.focused, appearance.focused_opacity)
             } else {
-                (&window_color, appearance.window_opacity)
+                (ctx.palette.window, appearance.window_opacity)
             };
 
-            if fill_alpha > 0.0 {
-                cr.set_source_rgba(fill_color.r, fill_color.g, fill_color.b, fill_alpha);
+            if alpha > 0.0 {
+                cr.set_source_rgba(fill.r, fill.g, fill.b, alpha);
                 rounded_rectangle(cr, x, y, w, h, appearance.border_radius);
                 cr.fill().ok();
             }
 
             if appearance.border_width > 0.0 {
-                cr.set_source_rgba(
-                    border_color.r,
-                    border_color.g,
-                    border_color.b,
-                    border_color.a,
-                );
+                cr.set_source_rgba(border.r, border.g, border.b, border.a);
                 cr.set_line_width(appearance.border_width);
                 rounded_rectangle(cr, x, y, w, h, appearance.border_radius);
                 cr.stroke().ok();
             }
 
-            draw_window_decorations(cr, window, x, y, w, h, config, icon_cache, widget_scale);
+            draw_window_decorations(ctx, window, x, y, w, h);
         }
     }
-
-    cr.restore().ok();
 }
 
 /// Draw a rounded rectangle path
@@ -1451,7 +1300,13 @@ mod tests {
         let before = layout_signature(&test_state(), "DP-1", WorkspaceMode::All);
 
         let mut state = test_state();
-        let win = state.workspaces.get_mut(&1).unwrap().windows.get_mut(&2).unwrap();
+        let win = state
+            .workspaces
+            .get_mut(&1)
+            .unwrap()
+            .windows
+            .get_mut(&2)
+            .unwrap();
         win.column_index = 1;
         win.window_index = 0;
 
